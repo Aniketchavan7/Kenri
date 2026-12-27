@@ -57,8 +57,9 @@ Run commands from the repository root (`d:\Projects\Kenri` or repo root) unless 
 - **Engine, API & Workers:** `CompiledRulepack`, exact `Decimal` arithmetic (`decimal literals` and unary minus), `KenriLocalClient` with currency-aware money parsing, signed answer-free eligibility receipts, stateful `apps/monitor` watchtower, and `worker-packet` symlink jail with `RenderPacket`.
 - **Web (`/`, `/programs/detail`, `/workspace`):** Encrypted citizen vault (`VaultPanel`), What-If sensitivity explorer & saved program comparison, 5-locale i18n with RTL-ready logical CSS, printable official next-steps checklist, and in-place revision drafts for live listings.
 - **Key CI Workflows (`.github/workflows/`):**
-  - Verification & budgets: `verify-all.yml`, `rulepack-diff.yml`, `wasm-budget.yml`, `fuzz.yml`, `actionlint.yml`, `openapi-lint.yml`, `workspace-db.yml`.
-  - Security, release & ops: `codeql.yml` (SHA-pinned), `security.yml` (`gitleaks` + `govulncheck`), `release.yml` (`kenri.wasm` + `SHA256SUMS.txt`), `monitor-freshness.yml`, `deploy-vercel.yml`, `import-benefits.yml`.
+  - Verification & budgets: `verify-all.yml`, `rulepack-diff.yml`, `wasm-budget.yml`, `fuzz.yml` (engine parser/eval/decimal/date + monitor + worker-packet, uploads crash corpora on failure), `actionlint.yml`, `openapi-lint.yml`, `workspace-db.yml` (includes bare `auth.uid()` check on new migrations).
+  - Security, release & ops: `codeql.yml` (SHA-pinned), `security.yml` (`gitleaks` + `govulncheck` + `pnpm audit`), `release.yml` (builds and uploads `kenri.wasm`, `SHA256SUMS.txt`, and SPDX SBOMs directly to GitHub Releases), `monitor-freshness.yml`, `deploy-vercel.yml`, `import-benefits.yml` (pre-import JSON array sanity check).
+  - Config & contract: `.github/dependabot.yml` (weekly grouped updates), `.github/release.yml` (categorized release notes), and `.github/scripts/workflows.test.js` (enforces SHA pinning, `permissions: {}`, `timeout-minutes`, `concurrency` on PR workflows, and `go-version-file`).
 
 ## Git, PR & WOCS Workflow Rules
 
@@ -66,6 +67,6 @@ Run commands from the repository root (`d:\Projects\Kenri` or repo root) unless 
 - **Linked Issue:** Every contributor PR must reference an open, assigned issue via `Closes #N` (or `Fixes #N` / `Resolves #N`).
 - **WOCS Label-Before-Merge:** Before merging any WOCS contributor PR, ensure it carries `wocs` and exactly one difficulty label (`level 1`, `level 2`, or `level 3`).
 - **Issue & PR Lifecycle:**
-  - Claiming: Star `SynthReaper/Kenri` and comment `/claim` on an unassigned issue (max 2 open assigned issues per contributor).
-  - Reminders & Unassignment: Assigned issues receive a check-in reminder after **3 days** of inactivity (without a `status/stale` label) and are automatically unassigned after **5 days** without a linked open PR.
-  - PR Review & Closure: CodeRabbit automatically reviews non-draft PRs once when opened (`.coderabbit.yaml`: `reviews.auto_review.enabled: true`, `auto_incremental_review: false`, `drafts: false`); follow-up pushes skip incremental auto-review to preserve quota. Reviewed PRs with **5+ days** of no author commit or reply are closed automatically, and closing an unmerged PR unassigns its author from linked open issues.
+  - Claiming: Star `SynthReaper/Kenri` and comment `/claim` on an unassigned issue (max 2 open assigned issues per contributor). Rejection paths deduplicate replies for 1 hour (reacting with `eyes`).
+  - Reminders & Unassignment: `stale-reminders.yml` runs twice daily (`17 6,18 * * *`, with `workflow_dispatch` `dry_run` support). Assigned issues receive a check-in reminder after **3 days** of inactivity and are automatically unassigned after **5 days** without a linked open PR.
+  - PR Review & Closure: CodeRabbit automatically reviews non-draft PRs once when opened (`.coderabbit.yaml`: `reviews.auto_review.enabled: true`, `auto_incremental_review: false`, `drafts: false`); follow-up pushes skip incremental auto-review to preserve quota. Reviewed PRs receive a **3-day** check-in nudge and are closed automatically after **5+ days** of no author commit or reply (measuring from the earliest unanswered review), and closing an unmerged PR unassigns its author from linked open issues.

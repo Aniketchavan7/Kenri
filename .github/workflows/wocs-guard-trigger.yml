@@ -7,12 +7,17 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: wocs-guard-trigger-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 env:
   GIT_DEFAULT_HASH: sha256
 
 jobs:
   note:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
     steps:
       - env:

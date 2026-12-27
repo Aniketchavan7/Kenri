@@ -5,6 +5,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: welcome-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 env:
   GIT_DEFAULT_HASH: sha256
 
@@ -12,6 +16,7 @@ jobs:
   greet:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: write
       issues: write

@@ -6,12 +6,17 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   GIT_DEFAULT_HASH: sha256
 
 jobs:
   engine-fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -19,14 +24,23 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: .go-version
-      - name: Fuzz expression parser and evaluator (30s each)
+      - name: Fuzz engine parser, evaluator, decimal, and date helpers (30s each)
         working-directory: packages/engine
         run: |
           go test -run='^$' -fuzz='^FuzzParseExpr$' -fuzztime=30s .
           go test -run='^$' -fuzz='^FuzzEvaluate$' -fuzztime=30s .
+          go test -run='^$' -fuzz='^FuzzParseDecimal$' -fuzztime=30s .
+          go test -run='^$' -fuzz='^FuzzParseISODate$' -fuzztime=30s .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: fuzz-corpus-engine
+          path: packages/engine/testdata/fuzz/
+          if-no-files-found: ignore
 
   monitor-fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -38,9 +52,16 @@ jobs:
         working-directory: apps/monitor
         run: |
           go test -run='^$' -fuzz='^FuzzNormalizeAndHash$' -fuzztime=30s .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: fuzz-corpus-monitor
+          path: apps/monitor/testdata/fuzz/
+          if-no-files-found: ignore
 
   worker-packet-fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -52,3 +73,9 @@ jobs:
         working-directory: apps/worker-packet
         run: |
           go test -run='^$' -fuzz='^FuzzResolveTemplatePath$' -fuzztime=30s .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: fuzz-corpus-worker-packet
+          path: apps/worker-packet/testdata/fuzz/
+          if-no-files-found: ignore

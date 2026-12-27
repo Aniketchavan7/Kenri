@@ -1,0 +1,33 @@
+changelog:
+  exclude:
+    labels:
+      - duplicate
+      - invalid
+      - wontfix
+  categories:
+    - title: Security
+      labels:
+        - type/security
+    - title: New Features
+      labels:
+        - type/feature
+    - title: Bug Fixes
+      labels:
+        - type/bug
+    - title: Rulepacks
+      labels:
+        - type/rulepack
+        - area/rulepacks
+    - title: Accessibility & UX
+      labels:
+        - accessibility
+    - title: Documentation
+      labels:
+        - type/docs
+    - title: CI, Tooling & Maintenance
+      labels:
+        - type/chore
+        - area/ci
+    - title: Other Changes
+      labels:
+        - "*"

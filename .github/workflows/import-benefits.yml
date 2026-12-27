@@ -35,6 +35,7 @@ jobs:
   stage-official-programs:
     if: ${{ github.ref == 'refs/heads/main' && vars.WORKSPACE_ENABLED == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: production
     permissions:
       contents: read
@@ -69,6 +70,16 @@ jobs:
             args+=(--authority "$IMPORT_AUTHORITY")
           fi
           node scripts/import-official-programs.mjs "${args[@]}"
+      - name: Validate imported JSON batch before staging
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/official-imports.json", "utf8"));
+            if (!Array.isArray(data) || data.length === 0 || data.length > 5000) {
+              throw new Error(`Unexpected import batch size: ${Array.isArray(data) ? data.length : typeof data}`);
+            }
+            console.log(`Validated ${data.length} imported official listings.`);
+          '
       - name: Stage new or changed official listings
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}

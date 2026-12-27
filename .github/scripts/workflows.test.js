@@ -49,3 +49,20 @@ test('Go versions come from .go-version or go.work', () => {
     assert.equal(files.length, setups.length, name);
   }
 });
+
+test('non-reusable jobs declare explicit timeout-minutes', () => {
+  for (const { name, source } of workflows) {
+    for (const job of jobsOf(source)) {
+      if (/^    uses:/m.test(job)) continue;
+      assert.match(job, /^    timeout-minutes:\s*\d+/m, `${name}: job ${job.split(':')[0].trim()} must declare timeout-minutes`);
+    }
+  }
+});
+
+test('pull_request workflows declare concurrency groups', () => {
+  for (const { name, source } of workflows) {
+    if (/^\s*pull_request:/m.test(source)) {
+      assert.match(source, /^concurrency:/m, `${name}: pull_request workflow must declare concurrency`);
+    }
+  }
+});

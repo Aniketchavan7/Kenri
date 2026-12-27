@@ -7,12 +7,17 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: rulepack-diff-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   GIT_DEFAULT_HASH: sha256
 
 jobs:
   rulepack-checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

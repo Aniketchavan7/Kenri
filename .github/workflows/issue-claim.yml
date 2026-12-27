@@ -17,6 +17,7 @@ jobs:
   claim:
     if: ${{ !github.event.issue.pull_request && (startsWith(github.event.comment.body, '/claim') || startsWith(github.event.comment.body, '/assign') || startsWith(github.event.comment.body, '/unclaim') || startsWith(github.event.comment.body, '/status')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       issues: write
       # listStargazersForRepo requires contents: write for GitHub Actions tokens (403 with read).
@@ -98,44 +99,8 @@ jobs:
               return;
             }
 
-            // /claim or /assign
-            const issueLabels = (context.payload.issue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
-            if (issueLabels.includes('status/needs-triage') || (!issueLabels.includes('status/ready') && !issueLabels.includes('wocs'))) {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: issueNumber,
-                body: `@${actor} This issue is waiting for maintainer triage/labels and cannot be claimed yet.`
-              });
-              return;
-            }
-
-            if (assignees.length > 0) {
-              const names = assignees.map(a => `@${a.login}`).join(', ');
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: issueNumber,
-                body: `@${actor} This issue is already assigned to ${names}.`
-              });
-              return;
-            }
-
-            const starred = await hasStarredRepo(actor);
-            if (!starred) {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: issueNumber,
-                body: `@${actor} Please **star** this repository (\`${owner}/${repo}\`) before claiming an issue, then comment \`/claim\` again.`
-              });
-              return;
-            }
-
-            const openIssuesOnly = await getOpenAssignedIssues(actor);
-            if (openIssuesOnly.length >= 2) {
-              const list = openIssuesOnly.map(i => `#${i.number}`).join(', ');
-              const marker = `<!-- kenri-claim-limit:${actor.toLowerCase()} -->`;
+            async function replyOncePerHour(key, message) {
+              const marker = `<!-- kenri-claim-dedup:${key}:${actor.toLowerCase()} -->`;
               const sinceIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
               const recentComments = await github.rest.issues.listCommentsForRepo({
                 owner,
@@ -145,10 +110,7 @@ jobs:
                 direction: 'desc',
                 per_page: 50
               });
-              const alreadyNotifiedRecently = recentComments.data.some(
-                c => (c.body || '').includes(marker)
-              );
-              if (alreadyNotifiedRecently) {
+              if (recentComments.data.some(c => (c.body || '').includes(marker))) {
                 await github.rest.reactions.createForIssueComment({
                   owner,
                   repo,
@@ -161,8 +123,45 @@ jobs:
                 owner,
                 repo,
                 issue_number: issueNumber,
-                body: `${marker}\n@${actor} You already have **${openIssuesOnly.length}** open assigned issues (${list}). Contributors can hold at most **2 open issues** at a time — finish one or comment \`/unclaim\` on an existing issue first.`
+                body: `${marker}\n${message}`
               });
+            }
+
+            // /claim or /assign
+            const issueLabels = (context.payload.issue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
+            if (issueLabels.includes('status/needs-triage') || (!issueLabels.includes('status/ready') && !issueLabels.includes('wocs'))) {
+              await replyOncePerHour(
+                `triage-${issueNumber}`,
+                `@${actor} This issue is waiting for maintainer triage/labels and cannot be claimed yet.`
+              );
+              return;
+            }
+
+            if (assignees.length > 0) {
+              const names = assignees.map(a => `@${a.login}`).join(', ');
+              await replyOncePerHour(
+                `assigned-${issueNumber}`,
+                `@${actor} This issue is already assigned to ${names}.`
+              );
+              return;
+            }
+
+            const starred = await hasStarredRepo(actor);
+            if (!starred) {
+              await replyOncePerHour(
+                'unstarred',
+                `@${actor} Please **star** this repository (\`${owner}/${repo}\`) before claiming an issue, then comment \`/claim\` again.`
+              );
+              return;
+            }
+
+            const openIssuesOnly = await getOpenAssignedIssues(actor);
+            if (openIssuesOnly.length >= 2) {
+              const list = openIssuesOnly.map(i => `#${i.number}`).join(', ');
+              await replyOncePerHour(
+                'limit',
+                `@${actor} You already have **${openIssuesOnly.length}** open assigned issues (${list}). Contributors can hold at most **2 open issues** at a time — finish one or comment \`/unclaim\` on an existing issue first.`
+              );
               return;
             }
 

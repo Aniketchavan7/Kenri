@@ -6,6 +6,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: labeler-${{ github.event.workflow_run.head_branch || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
 env:
   GIT_DEFAULT_HASH: sha256
 
@@ -13,6 +17,7 @@ jobs:
   label:
     if: github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write
@@ -57,12 +62,12 @@ jobs:
               const p = f.filename;
               if (p.startsWith('packages/engine/') || p.startsWith('tools/') || p.startsWith('spec/')) pathAreas.add('area/engine');
               if (p.startsWith('apps/web/') || p.startsWith('packages/consent/')) pathAreas.add('area/web');
-              if (p.startsWith('packages/packet/') || p.startsWith('packages/form-templates/')) pathAreas.add('area/packet');
+              if (p.startsWith('packages/packet/') || p.startsWith('packages/form-templates/') || p.startsWith('apps/worker-packet/')) pathAreas.add('area/packet');
               if (p.startsWith('apps/api/') || p.startsWith('packages/sdk-')) pathAreas.add('area/api');
               if (p.startsWith('apps/monitor/')) pathAreas.add('area/monitor');
               if (p.startsWith('rulepacks/')) pathAreas.add('area/rulepacks');
               if (p.startsWith('docs/') || p.endsWith('.md')) pathAreas.add('area/docs');
-              if (p.startsWith('.github/') || p.startsWith('scripts/') || p === 'Makefile' || p === 'vercel.json') pathAreas.add('area/ci');
+              if (p.startsWith('.github/') || p.startsWith('scripts/') || p.startsWith('supabase/') || p === 'Makefile' || p === 'vercel.json') pathAreas.add('area/ci');
             }
 
             // 2. Type label from PR title prefix (used as fallback when no linked issue provides type/*)
@@ -192,9 +197,19 @@ jobs:
             if (existing.has('ai-assisted') && !desired.has('ai-assisted')) {
               toRemove.push('ai-assisted');
             }
-            if (checkedLinkedIssue || issueNumbers.length === 0) {
+            if (checkedLinkedIssue || issueNumbers.length === 0 || issueNumbers.length > 1) {
               for (const name of existing) {
                 if (MANAGED_WOCS.has(name) && !desired.has(name)) {
+                  toRemove.push(name);
+                }
+              }
+            }
+            if (issueProvidedArea || issueProvidedType) {
+              for (const name of existing) {
+                if (issueProvidedArea && name.startsWith('area/') && !desired.has(name)) {
+                  toRemove.push(name);
+                }
+                if (issueProvidedType && name.startsWith('type/') && !desired.has(name)) {
                   toRemove.push(name);
                 }
               }

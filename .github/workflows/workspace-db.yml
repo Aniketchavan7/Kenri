@@ -9,9 +9,14 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: workspace-db-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   database-policy:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -28,6 +33,18 @@ jobs:
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check new migrations wrap auth.uid() as (select auth.uid())
+        run: |
+          set -euo pipefail
+          for file in supabase/migrations/*.sql; do
+            base=$(basename "$file")
+            if [[ "$base" > "20261225" ]]; then
+              if grep -niE 'auth\.uid\(\)' "$file" | grep -viE '\(\s*select\s+auth\.uid\(\)\s*\)' ; then
+                echo "::error file=$file::Bare auth.uid() detected; wrap as (select auth.uid()) per AGENTS.md"
+                exit 1
+              fi
+            fi
+          done
       - run: |
           psql -X -v ON_ERROR_STOP=1 -f supabase/tests/auth-fixture.sql
           for file in supabase/migrations/*.sql; do
