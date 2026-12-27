@@ -38,7 +38,8 @@ jobs:
           set -euo pipefail
           for file in supabase/migrations/*.sql; do
             base=$(basename "$file")
-            if [[ "$base" > "20261225" ]]; then
+            prefix=${base:0:8}
+            if [[ "$prefix" =~ ^[0-9]{8}$ && "$prefix" -gt 20261225 ]]; then
               if grep -niE 'auth\.uid\(\)' "$file" | grep -viE '\(\s*select\s+auth\.uid\(\)\s*\)' ; then
                 echo "::error file=$file::Bare auth.uid() detected; wrap as (select auth.uid()) per AGENTS.md"
                 exit 1
