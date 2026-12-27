@@ -7,6 +7,10 @@
 Find public benefits, scholarships, healthcare, and social support by region and need, check eligibility privately in your browser, and follow official agency guidance.
 
 [![Verify](https://github.com/SynthReaper/Kenri/actions/workflows/verify-all.yml/badge.svg)](https://github.com/SynthReaper/Kenri/actions/workflows/verify-all.yml)
+[![Latest Release](https://img.shields.io/github/v/release/SynthReaper/Kenri?color=145941&label=release)](https://github.com/SynthReaper/Kenri/releases)
+[![GitHub stars](https://img.shields.io/github/stars/SynthReaper/Kenri?style=flat&color=145941)](https://github.com/SynthReaper/Kenri/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/SynthReaper/Kenri?style=flat&color=48635a)](https://github.com/SynthReaper/Kenri/forks)
+[![Last commit](https://img.shields.io/github/last-commit/SynthReaper/Kenri?color=145941)](https://github.com/SynthReaper/Kenri/commits/main)
 [![Code license: Apache 2.0](https://img.shields.io/badge/code-Apache%202.0-145941)](LICENSE)
 [![Rulepack license: CC BY 4.0](https://img.shields.io/badge/rulepacks-CC%20BY%204.0-48635a)](LICENSE-DATA)
 
