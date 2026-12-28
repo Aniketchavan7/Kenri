@@ -235,13 +235,67 @@ func CheckLiveProgram(
 	return finding
 }
 
+// LiveProgramCheckOptions configures the bounded worker pool and per-host
+// politeness delay used when fetching upstream source digests for live
+// programs.
+type LiveProgramCheckOptions struct {
+	Workers      int
+	PerHostDelay time.Duration
+}
+
+const (
+	// DefaultLiveProgramWorkers is the default worker pool size for
+	// CheckLivePrograms when callers do not pass explicit options.
+	DefaultLiveProgramWorkers = 4
+	// DefaultLiveProgramPerHostDelay is the default minimum spacing between
+	// requests to the same host for CheckLivePrograms.
+	DefaultLiveProgramPerHostDelay = 250 * time.Millisecond
+)
+
+type prefetchedDigestFetcher struct {
+	observations map[string]Observation
+	fallback     DigestFetcher
+}
+
+func (p prefetchedDigestFetcher) FetchDigest(ctx context.Context, rawURL string) (string, error) {
+	key := strings.TrimSpace(rawURL)
+	if obs, ok := p.observations[key]; ok {
+		if obs.Status != "ok" {
+			return "", fmt.Errorf("%s", obs.Status)
+		}
+		return obs.Digest, nil
+	}
+	if p.fallback == nil {
+		return "", fmt.Errorf("missing prefetched digest for %s", rawURL)
+	}
+	return p.fallback.FetchDigest(ctx, rawURL)
+}
+
 // CheckLivePrograms runs freshness and source-diff checks across all provided
-// live programs and returns an aggregated MonitorReport.
+// live programs using the default bounded worker pool and per-host delay,
+// returning an aggregated MonitorReport in deterministic input order.
 func CheckLivePrograms(
 	ctx context.Context,
 	programs []LiveProgram,
 	now time.Time,
 	fetcher DigestFetcher,
+) MonitorReport {
+	return CheckLiveProgramsWithOptions(ctx, programs, now, fetcher, LiveProgramCheckOptions{
+		Workers:      DefaultLiveProgramWorkers,
+		PerHostDelay: DefaultLiveProgramPerHostDelay,
+	})
+}
+
+// CheckLiveProgramsWithOptions runs freshness and source-diff checks across all
+// provided live programs using CheckURLs's bounded worker pool and per-host
+// delay scheduler when fetcher != nil, while preserving deterministic input
+// ordering in the returned MonitorReport.
+func CheckLiveProgramsWithOptions(
+	ctx context.Context,
+	programs []LiveProgram,
+	now time.Time,
+	fetcher DigestFetcher,
+	opts LiveProgramCheckOptions,
 ) MonitorReport {
 	report := MonitorReport{
 		EvaluatedAt: now.UTC().Format(time.DateOnly),
@@ -249,8 +303,42 @@ func CheckLivePrograms(
 		Findings:    make([]ProgramFinding, 0, len(programs)),
 	}
 
+	effectiveFetcher := fetcher
+	if fetcher != nil && len(programs) > 0 {
+		sourceURLs := make([]string, 0, len(programs))
+		for _, p := range programs {
+			meta, _ := p.parseRulepackMeta()
+			for _, src := range resolveSourcesWithMeta(p.Source, p.SnapshotHash, meta) {
+				trimmed := strings.TrimSpace(src.URL)
+				if trimmed == "" {
+					continue
+				}
+				if src.SnapshotSHA256 != "" && !validDigest(src.SnapshotSHA256) {
+					continue
+				}
+				sourceURLs = append(sourceURLs, trimmed)
+			}
+		}
+
+		if len(sourceURLs) > 0 {
+			workers := opts.Workers
+			if workers < 1 {
+				workers = 1
+			}
+			observations := CheckURLs(ctx, fetcher, sourceURLs, workers, opts.PerHostDelay)
+			byURL := make(map[string]Observation, len(observations))
+			for _, obs := range observations {
+				byURL[obs.URL] = obs
+			}
+			effectiveFetcher = prefetchedDigestFetcher{
+				observations: byURL,
+				fallback:     fetcher,
+			}
+		}
+	}
+
 	for _, p := range programs {
-		finding := CheckLiveProgram(ctx, p, now, fetcher)
+		finding := CheckLiveProgram(ctx, p, now, effectiveFetcher)
 		report.Findings = append(report.Findings, finding)
 
 		if finding.Flagged() {
