@@ -693,6 +693,9 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 		}
 		upReq.Header.Set("Content-Type", "application/json")
 		upReq.Header.Set("Authorization", "Bearer "+workerToken)
+		if reqID := requestIDFromRequest(r); reqID != "" {
+			upReq.Header.Set("X-Request-Id", reqID)
+		}
 
 		upResp, err := workerClient.Do(upReq)
 		if err != nil {

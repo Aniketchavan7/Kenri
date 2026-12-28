@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -14,7 +17,18 @@ import (
 	"time"
 )
 
-// Metrics tracks payload-free request counts (#65, #303).
+// requestDurationBuckets defines fixed Prometheus histogram upper bounds (seconds).
+var requestDurationBuckets = []float64{
+	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+}
+
+type latencyHistogram struct {
+	buckets []uint64
+	count   uint64
+	sum     float64
+}
+
+// Metrics tracks payload-free request counts and latency histograms (#65, #303, #433).
 type Metrics struct {
 	TotalRequests atomic.Int64
 	RateLimited   atomic.Int64
@@ -23,6 +37,7 @@ type Metrics struct {
 	mu             sync.Mutex
 	byRoute        map[string]int64
 	packetOutcomes map[string]int64
+	durations      map[string]*latencyHistogram
 }
 
 func statusClass(status int) string {
@@ -72,6 +87,43 @@ func (m *Metrics) RecordRequest(method, route string, status int) {
 		m.byRoute = make(map[string]int64)
 	}
 	m.byRoute[key]++
+	m.mu.Unlock()
+}
+
+// RecordDuration observes a request duration in the bounded-bucket
+// kenri_http_request_duration_seconds histogram keyed by normalized method and route.
+func (m *Metrics) RecordDuration(method, route string, d time.Duration) {
+	if m == nil {
+		return
+	}
+	method = normalizeMethod(method)
+	if route == "" {
+		route = "unknown"
+	}
+	if d < 0 {
+		d = 0
+	}
+	secs := d.Seconds()
+	key := method + "|" + route
+
+	m.mu.Lock()
+	if m.durations == nil {
+		m.durations = make(map[string]*latencyHistogram)
+	}
+	h := m.durations[key]
+	if h == nil {
+		h = &latencyHistogram{
+			buckets: make([]uint64, len(requestDurationBuckets)),
+		}
+		m.durations[key] = h
+	}
+	h.count++
+	h.sum += secs
+	for i, bound := range requestDurationBuckets {
+		if secs <= bound {
+			h.buckets[i]++
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -127,6 +179,31 @@ func (m *Metrics) Render() string {
 			parts := strings.SplitN(k, "|", 3)
 			fmt.Fprintf(&b, "kenri_http_requests_by_route_total{method=%q,route=%q,status_class=%q} %d\n",
 				parts[0], parts[1], parts[2], m.byRoute[k])
+		}
+	}
+
+	durationKeys := make([]string, 0, len(m.durations))
+	for k := range m.durations {
+		durationKeys = append(durationKeys, k)
+	}
+	sort.Strings(durationKeys)
+	if len(durationKeys) > 0 {
+		b.WriteString("# HELP kenri_http_request_duration_seconds HTTP request duration in seconds by method and normalized route.\n")
+		b.WriteString("# TYPE kenri_http_request_duration_seconds histogram\n")
+		for _, k := range durationKeys {
+			parts := strings.SplitN(k, "|", 2)
+			h := m.durations[k]
+			for i, bound := range requestDurationBuckets {
+				le := strconv.FormatFloat(bound, 'f', -1, 64)
+				fmt.Fprintf(&b, "kenri_http_request_duration_seconds_bucket{method=%q,route=%q,le=%q} %d\n",
+					parts[0], parts[1], le, h.buckets[i])
+			}
+			fmt.Fprintf(&b, "kenri_http_request_duration_seconds_bucket{method=%q,route=%q,le=\"+Inf\"} %d\n",
+				parts[0], parts[1], h.count)
+			fmt.Fprintf(&b, "kenri_http_request_duration_seconds_sum{method=%q,route=%q} %s\n",
+				parts[0], parts[1], strconv.FormatFloat(h.sum, 'g', -1, 64))
+			fmt.Fprintf(&b, "kenri_http_request_duration_seconds_count{method=%q,route=%q} %d\n",
+				parts[0], parts[1], h.count)
 		}
 	}
 
@@ -330,13 +407,85 @@ func clientIP(remoteAddr string) string {
 	return host
 }
 
-// LogLine formats an allowlisted structured log entry with zero request-body PII (#64, #303).
+const (
+	requestIDHeader = "X-Request-Id"
+	maxRequestIDLen = 64
+)
+
+type requestIDContextKey struct{}
+
+var requestIDFallbackSeq atomic.Uint64
+
+// isValidRequestID reports whether raw is a non-empty bounded ASCII token
+// containing only safe identifier characters ([A-Za-z0-9._-]).
+func isValidRequestID(raw string) bool {
+	if len(raw) == 0 || len(raw) > maxRequestIDLen {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// ResolveRequestID returns raw if it is a valid bounded ASCII request ID,
+// otherwise generates a fresh 32-character hex request ID.
+func ResolveRequestID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if isValidRequestID(raw) {
+		return raw
+	}
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	seq := requestIDFallbackSeq.Add(1)
+	return fmt.Sprintf("req-%x-%x", time.Now().UnixNano(), seq)
+}
+
+func withRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDContextKey{}, id)
+}
+
+func requestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(requestIDContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func requestIDFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if id := requestIDFromContext(r.Context()); id != "" {
+		return id
+	}
+	return ResolveRequestID(r.Header.Get(requestIDHeader))
+}
+
+// LogLine formats an allowlisted structured log entry with zero request-body PII (#64, #303, #433).
+// Optional trailing arguments are method (index 0) and requestID (index 1).
 func LogLine(route string, status int, latency time.Duration, method ...string) string {
 	m := "UNKNOWN"
 	if len(method) > 0 && method[0] != "" {
 		m = method[0]
 	}
-	return fmt.Sprintf("route=%s status=%d latency_ms=%d method=%s", route, status, latency.Milliseconds(), m)
+	base := fmt.Sprintf("route=%s status=%d latency_ms=%d method=%s", route, status, latency.Milliseconds(), m)
+	if len(method) > 1 && isValidRequestID(method[1]) {
+		return base + " request_id=" + method[1]
+	}
+	return base
 }
 
 // WrapWithMiddleware applies rate limiting, metrics,
@@ -364,6 +513,8 @@ func WrapWithMiddlewareOptions(
 	return http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			reqID := ResolveRequestID(r.Header.Get(requestIDHeader))
+			r = r.WithContext(withRequestID(r.Context(), reqID))
 
 			recorder := &statusRecorder{
 				ResponseWriter: w,
@@ -371,6 +522,7 @@ func WrapWithMiddlewareOptions(
 			}
 
 			setSecurityHeaders(recorder)
+			recorder.Header().Set(requestIDHeader, reqID)
 			completed := false
 
 			if m != nil {
@@ -378,6 +530,7 @@ func WrapWithMiddlewareOptions(
 			}
 
 			defer func() {
+				elapsed := time.Since(start)
 				status := recorder.status
 
 				// A handler that aborted before committing
@@ -389,6 +542,7 @@ func WrapWithMiddlewareOptions(
 				route := logRoute(r)
 				if m != nil {
 					m.RecordRequest(r.Method, route, status)
+					m.RecordDuration(r.Method, route, elapsed)
 				}
 
 				if logWriter == nil {
@@ -398,8 +552,9 @@ func WrapWithMiddlewareOptions(
 				line := LogLine(
 					route,
 					status,
-					time.Since(start),
+					elapsed,
 					r.Method,
+					reqID,
 				)
 
 				if !completed {
@@ -557,7 +712,7 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Frame-Options", "DENY")
 }
 
-const corsExposeHeaders = "Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset"
+const corsExposeHeaders = "Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-Request-Id"
 
 // canonicalizeCORSOrigin validates and canonicalizes a single http/https origin
 // by lowercasing scheme/host and stripping scheme-default ports (:80, :443).
