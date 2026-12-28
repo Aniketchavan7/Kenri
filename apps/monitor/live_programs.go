@@ -264,6 +264,27 @@ type recordingDigestFetcher struct {
 	results map[string]prefetchedResult
 }
 
+func (r *recordingDigestFetcher) CheckRobots(ctx context.Context, rawURL string) (bool, error) {
+	rp, ok := r.inner.(robotsPreflighter)
+	if !ok {
+		return true, nil
+	}
+	allowed, err := rp.CheckRobots(ctx, rawURL)
+	if err != nil {
+		r.mu.Lock()
+		r.results[strings.TrimSpace(rawURL)] = prefetchedResult{err: fmt.Errorf("robots check failed: %w", err)}
+		r.mu.Unlock()
+		return false, err
+	}
+	if !allowed {
+		r.mu.Lock()
+		r.results[strings.TrimSpace(rawURL)] = prefetchedResult{err: fmt.Errorf("disallowed by robots.txt")}
+		r.mu.Unlock()
+		return false, nil
+	}
+	return true, nil
+}
+
 func (r *recordingDigestFetcher) FetchDigest(ctx context.Context, rawURL string) (string, error) {
 	digest, err := r.inner.FetchDigest(ctx, rawURL)
 	r.mu.Lock()

@@ -3,6 +3,10 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -147,5 +151,72 @@ func TestCheckLiveProgramsWithOptionsPerHostDelay(t *testing.T) {
 	// 3 requests to the same host must span at least 2 * perHostDelay (with small timer slack).
 	if elapsed < 50*time.Millisecond {
 		t.Fatalf("elapsed = %v, expected >= 50ms for 3 same-host requests with perHostDelay=%v", elapsed, perHost)
+	}
+}
+
+func TestCheckLiveProgramsColdRobotsRespectsPerHostDelay(t *testing.T) {
+	now := time.Date(2026, time.December, 28, 0, 0, 0, 0, time.UTC)
+	body := "<p>official-page</p>"
+	digest := NormalizeAndHash(body)
+
+	var robotsHits atomic.Int32
+	var mu sync.Mutex
+	var pageStarts []time.Time
+
+	robotsDelay := 120 * time.Millisecond
+	perHost := 40 * time.Millisecond
+
+	fetcher := NewFetcher([]string{"example.gov.in"})
+	fetcher.Client = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/robots.txt" {
+				robotsHits.Add(1)
+				time.Sleep(robotsDelay)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/plain"}},
+					Body:       io.NopCloser(strings.NewReader("User-agent: *\nAllow: /\n")),
+				}, nil
+			}
+			mu.Lock()
+			pageStarts = append(pageStarts, time.Now())
+			mu.Unlock()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	}
+
+	programs := []LiveProgram{
+		{ID: "r1", Slug: "r1", Title: "R1", Source: "https://example.gov.in/p1", SnapshotHash: digest},
+		{ID: "r2", Slug: "r2", Title: "R2", Source: "https://example.gov.in/p2", SnapshotHash: digest},
+		{ID: "r3", Slug: "r3", Title: "R3", Source: "https://example.gov.in/p3", SnapshotHash: digest},
+	}
+
+	report := CheckLiveProgramsWithOptions(context.Background(), programs, now, fetcher, LiveProgramCheckOptions{
+		Workers:      3,
+		PerHostDelay: perHost,
+	})
+
+	if report.Errors != 0 {
+		t.Fatalf("errors = %d, want 0 (findings=%+v)", report.Errors, report.Findings)
+	}
+	if got := robotsHits.Load(); got != 1 {
+		t.Fatalf("robots.txt hits = %d, want 1", got)
+	}
+	if len(pageStarts) != 3 {
+		t.Fatalf("page request count = %d, want 3", len(pageStarts))
+	}
+
+	sort.Slice(pageStarts, func(i, j int) bool { return pageStarts[i].Before(pageStarts[j]) })
+	for i := 1; i < len(pageStarts); i++ {
+		gap := pageStarts[i].Sub(pageStarts[i-1])
+		// Allow small scheduler jitter below perHostDelay, while still rejecting
+		// a cold-robots burst where workers fire immediately together (~0ms).
+		if gap < perHost-10*time.Millisecond {
+			t.Fatalf("gap between page request %d and %d = %v, want >= %v", i-1, i, gap, perHost-10*time.Millisecond)
+		}
 	}
 }
