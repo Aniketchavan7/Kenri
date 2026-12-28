@@ -309,6 +309,24 @@ func fetchLiveProgramsPaginated(
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
+	} else {
+		copied := *client
+		client = &copied
+	}
+	if client.CheckRedirect == nil {
+		expectedHost := strings.ToLower(parsed.Host)
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("refusing non-HTTPS redirect to %q", req.URL.Scheme)
+			}
+			if strings.ToLower(req.URL.Host) != expectedHost {
+				return fmt.Errorf("refusing cross-origin redirect to %q", req.URL.Host)
+			}
+			return nil
+		}
 	}
 
 	endpoint := base + "/rest/v1/workspace_live_programs?select=id,slug,title,source,rulepack_spec&order=published_at.asc,id.asc"

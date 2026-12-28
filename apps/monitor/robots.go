@@ -14,6 +14,7 @@ type robotsEntry struct {
 	body      string
 	allowAll  bool // robots.txt was 404: everything allowed
 	fetchedAt time.Time
+	lastUsed  time.Time
 }
 
 type robotsCall struct {
@@ -70,6 +71,8 @@ func (f *Fetcher) CheckRobots(ctx context.Context, rawURL string) (bool, error) 
 	f.mu.Lock()
 	entry, hit := f.robots[origin]
 	if hit && time.Since(entry.fetchedAt) < ttl {
+		entry.lastUsed = time.Now()
+		f.robots[origin] = entry
 		f.mu.Unlock()
 		return evalRobotsEntry(entry, path), nil
 	}
@@ -134,8 +137,9 @@ func (f *Fetcher) fetchRobotsEntry(ctx context.Context, robotsURL string) (robot
 	}
 	defer resp.Body.Close()
 
+	now := time.Now()
 	if resp.StatusCode == http.StatusNotFound {
-		return robotsEntry{allowAll: true, fetchedAt: time.Now()}, nil
+		return robotsEntry{allowAll: true, fetchedAt: now, lastUsed: now}, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return robotsEntry{}, fmt.Errorf("robots.txt returned HTTP status %d", resp.StatusCode)
@@ -148,7 +152,7 @@ func (f *Fetcher) fetchRobotsEntry(ctx context.Context, robotsURL string) (robot
 	if len(body) > MaxResponseBytes {
 		return robotsEntry{}, fmt.Errorf("robots.txt exceeds %d bytes", MaxResponseBytes)
 	}
-	return robotsEntry{body: string(body), fetchedAt: time.Now()}, nil
+	return robotsEntry{body: string(body), fetchedAt: now, lastUsed: now}, nil
 }
 
 func (f *Fetcher) storeRobots(origin string, entry robotsEntry) {
@@ -157,8 +161,11 @@ func (f *Fetcher) storeRobots(origin string, entry robotsEntry) {
 	if f.robots == nil {
 		f.robots = map[string]robotsEntry{}
 	}
+	if entry.lastUsed.IsZero() {
+		entry.lastUsed = time.Now()
+	}
 	if _, exists := f.robots[origin]; !exists {
-		evictOldest(f.robots, MaxRobotsCacheSize)
+		evictOldest(f.robots, MaxRobotsCacheSize, func(r robotsEntry) time.Time { return r.lastUsed })
 	}
 	f.robots[origin] = entry
 }

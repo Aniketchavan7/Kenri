@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"mime"
 	"net"
 	"net/http"
@@ -65,6 +66,9 @@ type Fetcher struct {
 	BaseRetryDelay time.Duration
 	// MaxRetryDelay caps both Retry-After waits and exponential backoff.
 	MaxRetryDelay time.Duration
+	// JitterRand returns a float in [0, 1) for bounded retry backoff jitter.
+	// Defaults to math/rand/v2.Float64 when nil.
+	JitterRand func() float64
 
 	mu          sync.Mutex
 	robots      map[string]robotsEntry
@@ -76,6 +80,7 @@ type validatorEntry struct {
 	etag         string
 	lastModified string
 	digest       string
+	lastUsed     time.Time
 }
 
 // NewFetcher builds a Fetcher with DNS/IP SSRF protections on both initial and redirect hops.
@@ -158,15 +163,19 @@ func isBlockedIP(ip net.IP) bool {
 	return false
 }
 
-// evictOldest removes one deterministic entry when a cache reaches maxSize.
-func evictOldest[V any](cache map[string]V, maxSize int) {
+// evictOldest removes the least-recently-used entry when a cache reaches maxSize,
+// breaking timestamp ties deterministically by lexicographically smallest key.
+func evictOldest[V any](cache map[string]V, maxSize int, lastUsed func(V) time.Time) {
 	if maxSize <= 0 || len(cache) < maxSize {
 		return
 	}
 	var victim string
-	for k := range cache {
-		if victim == "" || k < victim {
+	var oldest time.Time
+	for k, v := range cache {
+		ts := lastUsed(v)
+		if victim == "" || ts.Before(oldest) || (ts.Equal(oldest) && k < victim) {
 			victim = k
+			oldest = ts
 		}
 	}
 	if victim != "" {
@@ -189,8 +198,29 @@ func (f *Fetcher) validateURL(u *url.URL) error {
 }
 
 func retryAfterDelay(header string, attempt int, baseDelay, maxDelay time.Duration) time.Duration {
+	return retryAfterDelayWithJitter(header, attempt, baseDelay, maxDelay, nil)
+}
+
+func retryAfterDelayWithJitter(header string, attempt int, baseDelay, maxDelay time.Duration, randFloat func() float64) time.Duration {
 	if maxDelay < 0 {
 		maxDelay = 0
+	}
+	applyJitter := func(d time.Duration) time.Duration {
+		if d <= 0 || randFloat == nil {
+			return d
+		}
+		r := randFloat()
+		if r < 0 {
+			r = 0
+		} else if r > 1 {
+			r = 1
+		}
+		// Bounded jitter in [0.75*d, d] avoids thundering herds while never exceeding maxDelay.
+		jitter := time.Duration(float64(d) * 0.25 * r)
+		if jitter >= d {
+			return 0
+		}
+		return d - jitter
 	}
 	trimmed := strings.TrimSpace(header)
 	if trimmed != "" {
@@ -200,9 +230,9 @@ func retryAfterDelay(header string, attempt int, baseDelay, maxDelay time.Durati
 			}
 			delay := time.Duration(secs) * time.Second
 			if maxDelay > 0 && delay > maxDelay {
-				return maxDelay
+				delay = maxDelay
 			}
-			return delay
+			return applyJitter(delay)
 		}
 		if ts, err := http.ParseTime(trimmed); err == nil {
 			delay := time.Until(ts)
@@ -210,9 +240,9 @@ func retryAfterDelay(header string, attempt int, baseDelay, maxDelay time.Durati
 				return 0
 			}
 			if maxDelay > 0 && delay > maxDelay {
-				return maxDelay
+				delay = maxDelay
 			}
-			return delay
+			return applyJitter(delay)
 		}
 	}
 	if baseDelay <= 0 {
@@ -221,17 +251,17 @@ func retryAfterDelay(header string, attempt int, baseDelay, maxDelay time.Durati
 	delay := baseDelay
 	for i := 0; i < attempt; i++ {
 		if maxDelay > 0 && delay >= maxDelay {
-			return maxDelay
+			return applyJitter(maxDelay)
 		}
 		if delay > maxDelay/2 && maxDelay > 0 {
-			return maxDelay
+			return applyJitter(maxDelay)
 		}
 		delay *= 2
 	}
 	if maxDelay > 0 && delay > maxDelay {
-		return maxDelay
+		delay = maxDelay
 	}
-	return delay
+	return applyJitter(delay)
 }
 
 func (f *Fetcher) retryLimits() (maxRetries int, baseDelay, maxDelay time.Duration) {
@@ -258,6 +288,10 @@ func (f *Fetcher) doWithRetry(ctx context.Context, buildReq func() (*http.Reques
 		return nil, fmt.Errorf("fetcher has no HTTP client")
 	}
 	maxRetries, baseDelay, maxDelay := f.retryLimits()
+	jitterFn := f.JitterRand
+	if jitterFn == nil {
+		jitterFn = rand.Float64
+	}
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -274,7 +308,7 @@ func (f *Fetcher) doWithRetry(ctx context.Context, buildReq func() (*http.Reques
 		if !retryable || attempt >= maxRetries {
 			return resp, nil
 		}
-		wait := retryAfterDelay(resp.Header.Get("Retry-After"), attempt, baseDelay, maxDelay)
+		wait := retryAfterDelayWithJitter(resp.Header.Get("Retry-After"), attempt, baseDelay, maxDelay, jitterFn)
 		resp.Body.Close()
 		if wait > 0 {
 			timer := time.NewTimer(wait)
@@ -312,6 +346,10 @@ func (f *Fetcher) FetchDigest(ctx context.Context, rawURL string) (string, error
 
 	f.mu.Lock()
 	cached, hasCached := f.validators[rawURL]
+	if hasCached {
+		cached.lastUsed = time.Now()
+		f.validators[rawURL] = cached
+	}
 	f.mu.Unlock()
 	resp, err := f.doWithRetry(ctx, func() (*http.Request, error) {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -372,9 +410,9 @@ func (f *Fetcher) FetchDigest(ctx context.Context, rawURL string) (string, error
 			f.validators = map[string]validatorEntry{}
 		}
 		if _, exists := f.validators[rawURL]; !exists {
-			evictOldest(f.validators, MaxValidatorsCacheSize)
+			evictOldest(f.validators, MaxValidatorsCacheSize, func(v validatorEntry) time.Time { return v.lastUsed })
 		}
-		f.validators[rawURL] = validatorEntry{etag: etag, lastModified: lm, digest: digest}
+		f.validators[rawURL] = validatorEntry{etag: etag, lastModified: lm, digest: digest, lastUsed: time.Now()}
 	} else {
 		// A 200 with no validators supersedes any cached entry; keeping
 		// it would let a later 304 return the stale digest.
@@ -396,9 +434,9 @@ func (f *Fetcher) SeedValidators(url, etag, lastModified, digest string) {
 		f.validators = map[string]validatorEntry{}
 	}
 	if _, exists := f.validators[url]; !exists {
-		evictOldest(f.validators, MaxValidatorsCacheSize)
+		evictOldest(f.validators, MaxValidatorsCacheSize, func(v validatorEntry) time.Time { return v.lastUsed })
 	}
-	f.validators[url] = validatorEntry{etag: etag, lastModified: lastModified, digest: digest}
+	f.validators[url] = validatorEntry{etag: etag, lastModified: lastModified, digest: digest, lastUsed: time.Now()}
 }
 
 // Validators returns the cached validators for a URL, if any.
@@ -406,5 +444,9 @@ func (f *Fetcher) Validators(url string) (etag, lastModified string, ok bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	v, ok := f.validators[url]
+	if ok {
+		v.lastUsed = time.Now()
+		f.validators[url] = v
+	}
 	return v.etag, v.lastModified, ok
 }
