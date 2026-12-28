@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -369,6 +370,7 @@ func WrapWithMiddlewareOptions(
 				status:         http.StatusOK,
 			}
 
+			setSecurityHeaders(recorder)
 			completed := false
 
 			if m != nil {
@@ -545,4 +547,90 @@ func logRoute(r *http.Request) string {
 	default:
 		return "unknown"
 	}
+}
+
+// setSecurityHeaders applies baseline HTTP security headers across all responses
+// (JSON endpoints, /metrics, errors, and CORS preflights).
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+}
+
+// ParseCORSAllowedOrigins parses a comma-separated list of explicit http/https
+// origins from CORS_ALLOWED_ORIGINS. Wildcard "*" is always rejected.
+func ParseCORSAllowedOrigins(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	origins := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		origin := strings.TrimSpace(part)
+		if origin == "" {
+			continue
+		}
+		if origin == "*" {
+			return nil, fmt.Errorf("wildcard CORS origin '*' is not allowed")
+		}
+		parsed, err := url.Parse(origin)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+			parsed.Host == "" || parsed.User != nil ||
+			parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return nil, fmt.Errorf("invalid CORS origin %q: expected scheme://host[:port]", origin)
+		}
+		normalized := parsed.Scheme + "://" + parsed.Host
+		if _, exists := seen[normalized]; !exists {
+			seen[normalized] = struct{}{}
+			origins = append(origins, normalized)
+		}
+	}
+	return origins, nil
+}
+
+// WithCORS enforces an opt-in strict origin allowlist. When allowedOrigins is
+// empty, no Access-Control-Allow-Origin header is emitted. Wildcard "*" is
+// never accepted or emitted.
+func WithCORS(next http.Handler, allowedOrigins []string) http.Handler {
+	allow := make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		o = strings.TrimSpace(o)
+		if o != "" && o != "*" {
+			allow[o] = struct{}{}
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		if len(allow) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Origin")
+		_, ok := allow[origin]
+		isPreflight := r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
+		if !ok {
+			if isPreflight {
+				writeError(w, http.StatusForbidden, "cors_origin_denied", "origin not allowed")
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		if isPreflight {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

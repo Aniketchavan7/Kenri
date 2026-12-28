@@ -79,9 +79,9 @@ type packetRequest struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
+	setSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
@@ -302,6 +302,7 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 	})
 
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(metrics.Render()))
@@ -785,14 +786,22 @@ func main() {
 		log.Fatal(err)
 	}
 
+	corsOrigins, err := ParseCORSAllowedOrigins(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	metrics := &Metrics{}
 	limiter := NewRateLimiter(60)
-	handler := WrapWithMiddlewareOptions(
-		NewMuxWithMetrics(metrics, *catalogFlag),
-		limiter,
-		metrics,
-		os.Stdout,
-		trusted,
+	handler := WithCORS(
+		WrapWithMiddlewareOptions(
+			NewMuxWithMetrics(metrics, *catalogFlag),
+			limiter,
+			metrics,
+			os.Stdout,
+			trusted,
+		),
+		corsOrigins,
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
