@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -252,18 +253,34 @@ const (
 	DefaultLiveProgramPerHostDelay = 250 * time.Millisecond
 )
 
+type prefetchedResult struct {
+	digest string
+	err    error
+}
+
+type recordingDigestFetcher struct {
+	inner   DigestFetcher
+	mu      sync.Mutex
+	results map[string]prefetchedResult
+}
+
+func (r *recordingDigestFetcher) FetchDigest(ctx context.Context, rawURL string) (string, error) {
+	digest, err := r.inner.FetchDigest(ctx, rawURL)
+	r.mu.Lock()
+	r.results[strings.TrimSpace(rawURL)] = prefetchedResult{digest: digest, err: err}
+	r.mu.Unlock()
+	return digest, err
+}
+
 type prefetchedDigestFetcher struct {
-	observations map[string]Observation
-	fallback     DigestFetcher
+	results  map[string]prefetchedResult
+	fallback DigestFetcher
 }
 
 func (p prefetchedDigestFetcher) FetchDigest(ctx context.Context, rawURL string) (string, error) {
 	key := strings.TrimSpace(rawURL)
-	if obs, ok := p.observations[key]; ok {
-		if obs.Status != "ok" {
-			return "", fmt.Errorf("%s", obs.Status)
-		}
-		return obs.Digest, nil
+	if res, ok := p.results[key]; ok {
+		return res.digest, res.err
 	}
 	if p.fallback == nil {
 		return "", fmt.Errorf("missing prefetched digest for %s", rawURL)
@@ -325,14 +342,23 @@ func CheckLiveProgramsWithOptions(
 			if workers < 1 {
 				workers = 1
 			}
-			observations := CheckURLs(ctx, fetcher, sourceURLs, workers, opts.PerHostDelay)
-			byURL := make(map[string]Observation, len(observations))
-			for _, obs := range observations {
-				byURL[obs.URL] = obs
+			recorder := &recordingDigestFetcher{
+				inner:   fetcher,
+				results: make(map[string]prefetchedResult, len(sourceURLs)),
 			}
+			observations := CheckURLs(ctx, recorder, sourceURLs, workers, opts.PerHostDelay)
+			// Also record any context-cancellation errors returned before FetchDigest ran.
+			recorder.mu.Lock()
+			for _, obs := range observations {
+				if _, exists := recorder.results[obs.URL]; !exists && obs.Status != "ok" {
+					recorder.results[obs.URL] = prefetchedResult{err: fmt.Errorf("%s", obs.Status)}
+				}
+			}
+			results := recorder.results
+			recorder.mu.Unlock()
 			effectiveFetcher = prefetchedDigestFetcher{
-				observations: byURL,
-				fallback:     fetcher,
+				results:  results,
+				fallback: fetcher,
 			}
 		}
 	}
