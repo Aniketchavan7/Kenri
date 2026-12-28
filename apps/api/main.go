@@ -793,9 +793,9 @@ func main() {
 
 	metrics := &Metrics{}
 	limiter := NewRateLimiter(60)
-	handler := WithCORS(
+	handler := WithCORSHeaders(
 		WrapWithMiddlewareOptions(
-			NewMuxWithMetrics(metrics, *catalogFlag),
+			WithCORSPreflight(NewMuxWithMetrics(metrics, *catalogFlag), corsOrigins),
 			limiter,
 			metrics,
 			os.Stdout,

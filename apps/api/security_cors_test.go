@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -138,4 +139,109 @@ func TestWithCORSPreflightAndOrigins(t *testing.T) {
 		t.Fatalf("default empty CORS ACAO = %q, want empty", got)
 	}
 	assertBaselineSecurityHeaders(t, recDefault)
+}
+
+func TestParseCORSAllowedOriginsCanonicalization(t *testing.T) {
+	origins, err := ParseCORSAllowedOrigins("https://APP.KENRI.ORG, https://app.kenri.org:443, http://LOCALHOST:80, http://localhost:3000")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"https://app.kenri.org", "http://localhost", "http://localhost:3000"}
+	if len(origins) != len(want) {
+		t.Fatalf("origins = %v, want %v", origins, want)
+	}
+	for i := range want {
+		if origins[i] != want[i] {
+			t.Fatalf("origins[%d] = %q, want %q", i, origins[i], want[i])
+		}
+	}
+
+	// Verify canonicalized config matches lowercase browser Origin header.
+	handler := WithCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), origins)
+	req := httptest.NewRequest(http.MethodOptions, "/v1/evaluate", nil)
+	req.Header.Set("Origin", "https://app.kenri.org")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("canonicalized preflight status = %d, want 204", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "Retry-After") || !strings.Contains(got, "X-RateLimit-Remaining") {
+		t.Fatalf("Access-Control-Expose-Headers = %q, want Retry-After and X-RateLimit-*", got)
+	}
+}
+
+func TestCORSPreflightRateLimitMetricsLoggingAndErrorHeaders(t *testing.T) {
+	var logs bytes.Buffer
+	metrics := &Metrics{}
+	limiter := NewRateLimiter(1)
+	origins := []string{"https://app.kenri.org"}
+
+	panicMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/panic" {
+			panic("boom")
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := WithCORSHeaders(
+		WrapWithMiddlewareOptions(
+			WithCORSPreflight(panicMux, origins),
+			limiter,
+			metrics,
+			&logs,
+			nil,
+		),
+		origins,
+	)
+
+	// 1st preflight -> 204, counted in metrics & logged.
+	pre1 := httptest.NewRequest(http.MethodOptions, "/v1/evaluate", nil)
+	pre1.RemoteAddr = "198.51.100.10:12345"
+	pre1.Header.Set("Origin", "https://app.kenri.org")
+	pre1.Header.Set("Access-Control-Request-Method", "POST")
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, pre1)
+	if rec1.Code != http.StatusNoContent {
+		t.Fatalf("first preflight status = %d, want 204", rec1.Code)
+	}
+	if logs.Len() == 0 {
+		t.Fatalf("expected preflight request to be logged")
+	}
+
+	// 2nd preflight from same IP -> 429 rate-limited AND retains CORS + expose + security headers.
+	pre2 := httptest.NewRequest(http.MethodOptions, "/v1/evaluate", nil)
+	pre2.RemoteAddr = "198.51.100.10:12346"
+	pre2.Header.Set("Origin", "https://app.kenri.org")
+	pre2.Header.Set("Access-Control-Request-Method", "POST")
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, pre2)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("second preflight status = %d, want 429", rec2.Code)
+	}
+	if got := rec2.Header().Get("Access-Control-Allow-Origin"); got != "https://app.kenri.org" {
+		t.Fatalf("429 ACAO = %q, want https://app.kenri.org", got)
+	}
+	if got := rec2.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "Retry-After") {
+		t.Fatalf("429 Access-Control-Expose-Headers = %q, want Retry-After", got)
+	}
+	assertBaselineSecurityHeaders(t, rec2)
+	if metrics.RateLimited.Load() != 1 {
+		t.Fatalf("metrics.RateLimited = %d, want 1", metrics.RateLimited.Load())
+	}
+
+	// Recovered 500 from different IP -> retains CORS + expose + security headers.
+	panicReq := httptest.NewRequest(http.MethodGet, "/v1/panic", nil)
+	panicReq.RemoteAddr = "198.51.100.11:12345"
+	panicReq.Header.Set("Origin", "https://app.kenri.org")
+	recPanic := httptest.NewRecorder()
+	handler.ServeHTTP(recPanic, panicReq)
+	if recPanic.Code != http.StatusInternalServerError {
+		t.Fatalf("panic status = %d, want 500", recPanic.Code)
+	}
+	if got := recPanic.Header().Get("Access-Control-Allow-Origin"); got != "https://app.kenri.org" {
+		t.Fatalf("500 ACAO = %q, want https://app.kenri.org", got)
+	}
+	assertBaselineSecurityHeaders(t, recPanic)
 }
